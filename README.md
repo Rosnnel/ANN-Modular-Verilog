@@ -1,6 +1,8 @@
-# ANN modular en Verilog
+# Descripción modular de una red neuronal artificial en Verilog
 
-Una red **5 → 10 → 1** de punto fijo con diez neuronas ReLU en paralelo. Cada transacción captura cinco entradas, calcula la capa oculta y registra una salida lineal convertida a una cuenta entera. Se puede seguir cada etapa en el simulador, desde el primer pulso de `StartANN` hasta `ANNReady`.
+Para implementar una red neuronal artificial en una FPGA se requiere establecer cómo se representarán los datos de entrada, los pesos y los valores de sesgo de cada una de las neuronas, así como la forma en que se realizarán las multiplicaciones y las sumas necesarias para obtener la salida de cada capa. Dado que los productos asociados a una neurona se pueden calcular de manera independiente, es posible implementar varios multiplicadores y realizar estas operaciones simultáneamente.
+
+La red que se describe a continuación cuenta con cinco entradas, una capa oculta de diez neuronas con función de activación ReLU y una neurona de salida con función lineal. Por lo tanto, para la primera capa se requieren cincuenta productos y para la salida se requieren diez. Los resultados parciales se almacenan en registros, de manera que las sumas y la adecuación del formato numérico se realizan en ciclos sucesivos.
 
 ```mermaid
 flowchart LR
@@ -12,17 +14,17 @@ flowchart LR
     R --> D["DataOut"]
 ```
 
-## Ejecutar el ejemplo
+## Conformación de los datos de entrada
 
-Con Python 3, Make e Icarus Verilog con soporte SystemVerilog, desde la raíz ejecuta
+En una aplicación en la cual se utiliza la diferencia entre una referencia y una variable medida, el valor actual del error no permite determinar por sí solo si la variable está aumentando o disminuyendo. Por esta razón, en la [capa de entrada](rtl/ANNInputLayer.v) se conservan el error actual, los dos errores anteriores y los dos últimos valores de la señal de realimentación.
 
-```sh
-make test
-```
+Al iniciar un cálculo, el valor presente en `DutyFeedback` corresponde a la acción que ya se aplicó al sistema. El registro que conservaba este valor antes de la captura contiene entonces la acción aplicada en el periodo anterior. La actualización se realiza únicamente al aceptar una nueva muestra, de modo que los ciclos empleados en calcular la salida no desplazan nuevamente el historial.
 
-El resultado esperado es `PASS ANN 260 cases | 10 cycles | reset and busy`. Para generar únicamente las memorias sintéticas y los vectores usa `make demo`. Los resultados quedan en `build/`. Ejecuta las herramientas desde la raíz para resolver las rutas de las memorias.
+## Operación de las neuronas
 
-## Cómo se reparte el cálculo
+Para cada neurona de la [capa oculta](rtl/ANNHiddenLayer.v) se realiza la suma de los productos de las entradas por sus respectivos pesos y se adiciona el sesgo. Los datos se representan con 18 bits con signo, 12 de ellos fraccionarios. Como el producto conserva 24 bits fraccionarios, es necesario alinear el sesgo antes de sumarlo. Una vez realizada la suma se redondea el resultado y se aplica la limitación correspondiente a la función de activación.
+
+En el [controlador](rtl/ANNController.v), el flanco en el que coinciden `StartANN` y `ANNReady` se toma como referencia para determinar la latencia.
 
 | Flancos desde la aceptación | Módulos | Operación |
 |---|---|---|
@@ -31,11 +33,13 @@ El resultado esperado es `PASS ANN 260 cases | 10 cycles | reset and busy`. Para
 | 5 a 9 | [Capa de salida](rtl/ANNOutputLayer.v) y [neurona lineal](rtl/ANNOutputNeuronLinear.v) | Reduce los diez productos en un árbol de sumas y cuantiza. |
 | 10 | [Controlador](rtl/ANNController.v) | Actualiza la salida y vuelve al estado disponible. |
 
-El controlador acepta una muestra en un flanco ascendente con `StartANN` y `ANNReady` activos. Los pulsos durante el cálculo se ignoran. El resultado está disponible diez ciclos después y la siguiente captura puede ocurrir en el flanco 11. El reset es asíncrono y activo en alto. La configuración del ejemplo usa 18 bits con signo y 12 bits fraccionarios.
+Durante estos diez ciclos el controlador ignora las solicitudes adicionales. La siguiente muestra puede aceptarse en el flanco 11. Esta diferencia entre latencia e intervalo de aceptación es importante cuando se desea determinar la frecuencia a la cual se puede actualizar la salida.
 
-## Un experimento reproducible
+## Comprobación de la descripción
 
-El [generador](sim/demo.py) crea coeficientes a mano a partir de potencias de dos. Cada par de neuronas calcula las dos partes de una diferencia con signo. La igualdad `ReLU(x) − ReLU(−x) = x` permite comprobar la red mediante una expresión afín independiente. El [banco](sim/ANNController_TB.sv) compara cada salida, comprueba los dos límites, altera las entradas durante el cálculo y reinicia a mitad de una transacción.
+Para verificar el cálculo se aprovecha que la diferencia entre ReLU(x) y ReLU(−x) es igual a x. El [generador de coeficientes](sim/demo.py) utiliza dos neuronas por cada entrada y asigna pesos conocidos. Esto permite calcular la salida esperada mediante una expresión afín independiente del árbol de sumadores implementado en Verilog.
+
+Con Python 3, Make e Icarus Verilog instalados, se debe ejecutar `make test` desde la raíz. El [banco de pruebas](sim/ANNController_TB.sv) aplica inicialmente los cuatro casos de la tabla en el orden indicado. Si se cambia la secuencia, también cambian los valores almacenados en la capa de entrada.
 
 | Referencia | Muestra | Realimentación | Salida esperada en secuencia |
 |---:|---:|---:|---:|
@@ -44,10 +48,8 @@ El [generador](sim/demo.py) crea coeficientes a mano a partir de potencias de do
 | 0 | 1023 | 0 | 0 |
 | 512 | 512 | 312 | 593 |
 
-Los valores dependen del historial. Para reproducir la tabla hay que aplicar los cuatro casos en ese orden tras el reset. Los árboles de suma tienen dimensiones fijas para cinco y diez términos.
+La simulación comprende 260 transacciones, incluyendo las condiciones de saturación y el reinicio durante una operación. El resultado esperado es `PASS ANN 260 cases | 10 cycles | reset and busy`. Con `make demo` se generan únicamente las memorias y los vectores de prueba en `build/demo/`.
 
-La edición muestra la arquitectura de inferencia. Los coeficientes sirven exclusivamente para simulación didáctica. No se incluye un modelo entrenado. Evita conectar este ejemplo a una etapa de potencia.
+Los coeficientes de este ejemplo se utilizan exclusivamente para comprobar la arquitectura de inferencia en simulación. El ejemplo no debe conectarse a una etapa de potencia.
 
-## Autoría y permisos
-
-Diseño de Rosnnel Moncada. En esta edición se adaptaron las rutas de las memorias y se añadieron una referencia matemática y un banco de pruebas. [Licencia de estudio individual](LICENSE). La docencia institucional que requiere autorización tiene licencia de pago. El uso comercial se acuerda por separado.
+Diseño y desarrollo de Rosnnel Moncada. La [licencia de estudio individual](LICENSE) permite estudiar y modificar el material en privado. La docencia institucional que requiera autorización se ofrece mediante licencia de pago. El uso comercial se acuerda por separado.
