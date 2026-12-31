@@ -1,8 +1,12 @@
 # Descripción modular de una red neuronal artificial en Verilog
 
-Para implementar una red neuronal artificial en una FPGA se requiere establecer cómo se representarán los datos de entrada, los pesos y los valores de sesgo de cada una de las neuronas, así como la forma en que se realizarán las multiplicaciones y las sumas necesarias para obtener la salida de cada capa. Dado que los productos asociados a una neurona se pueden calcular de manera independiente, es posible implementar varios multiplicadores y realizar estas operaciones simultáneamente.
+Al medir periódicamente una variable y comparar su valor con el que se desea obtener, es posible que en dos instantes diferentes se presente el mismo error. Por ejemplo, para una referencia de 100 y una medida de 95 se obtiene un error de cinco unidades. Si la medida anterior fue de 90, la variable se está aproximando a la referencia. Si fue de 98, se está alejando de ella. Por esta razón, al determinar la acción que se va a realizar sobre el sistema puede ser de interés conservar, además del error actual, información de los instantes anteriores.
 
-La red que se describe a continuación cuenta con cinco entradas, una capa oculta de diez neuronas con función de activación ReLU y una neurona de salida con función lineal. Por lo tanto, para la primera capa se requieren cincuenta productos y para la salida se requieren diez. Los resultados parciales se almacenan en registros, de manera que las sumas y la adecuación del formato numérico se realizan en ciclos sucesivos.
+Una forma de relacionar estos datos para obtener un valor de salida consiste en utilizar una **red neuronal artificial** (ANN, por sus siglas en inglés). La red está conformada por unidades de cálculo denominadas neuronas. En cada neurona se multiplica el valor de cada entrada por un coeficiente, denominado peso, se suman los productos y se adiciona un término independiente o sesgo. Al resultado de esta operación se le aplica una función de activación que determina la salida de la neurona.
+
+Cuando varias neuronas reciben los mismos datos se pueden utilizar pesos diferentes en cada una de ellas. Sus salidas constituyen entonces un nuevo conjunto de datos que puede utilizar otra neurona para realizar el cálculo siguiente. De esta manera se organiza la red en capas.
+
+Para estudiar la implementación de estas operaciones en un dispositivo de lógica programable (FPGA) se describió en Verilog una red de cinco entradas, diez neuronas en la capa intermedia u oculta y una neurona de salida. En la figura se muestra cómo se distribuyen las operaciones desde que se acepta una muestra hasta que se actualiza la salida de la red.
 
 ```mermaid
 flowchart LR
@@ -16,15 +20,19 @@ flowchart LR
 
 ## Conformación de los datos de entrada
 
-En una aplicación en la cual se utiliza la diferencia entre una referencia y una variable medida, el valor actual del error no permite determinar por sí solo si la variable está aumentando o disminuyendo. Por esta razón, en la [capa de entrada](rtl/ANNInputLayer.v) se conservan el error actual, los dos errores anteriores y los dos últimos valores de la señal de realimentación.
+En el ejemplo inicial se utilizaron dos medidas consecutivas para establecer si la variable se aproximaba a la referencia. En la [capa de entrada](rtl/ANNInputLayer.v) se calcula el error restando la medida de la referencia y se conservan, además del valor actual, los dos errores anteriores. Las dos entradas restantes corresponden a los últimos valores de la señal de realimentación.
 
 Al iniciar un cálculo, el valor presente en `DutyFeedback` corresponde a la acción que ya se aplicó al sistema. El registro que conservaba este valor antes de la captura contiene entonces la acción aplicada en el periodo anterior. La actualización se realiza únicamente al aceptar una nueva muestra, de modo que los ciclos empleados en calcular la salida no desplazan nuevamente el historial.
 
 ## Operación de las neuronas
 
-Para cada neurona de la [capa oculta](rtl/ANNHiddenLayer.v) se realiza la suma de los productos de las entradas por sus respectivos pesos y se adiciona el sesgo. Los datos se representan con 18 bits con signo, 12 de ellos fraccionarios. Como el producto conserva 24 bits fraccionarios, es necesario alinear el sesgo antes de sumarlo. Una vez realizada la suma se redondea el resultado y se aplica la limitación correspondiente a la función de activación.
+Como cada neurona de la [capa oculta](rtl/ANNHiddenLayer.v) recibe cinco datos, para las diez neuronas se requieren cincuenta multiplicaciones. Los productos son independientes y se pueden calcular simultáneamente. Para efectuar las sumas, en cambio, se debe disponer de los resultados de las multiplicaciones. Por esta razón se almacenan los resultados parciales en registros y se distribuye el cálculo en varios ciclos de reloj.
 
-En el [controlador](rtl/ANNController.v), el flanco en el que coinciden `StartANN` y `ANNReady` se toma como referencia para determinar la latencia.
+Los datos se representan en punto fijo con 18 bits con signo, de los cuales 12 corresponden a la parte fraccionaria. Al multiplicar dos datos se obtienen 24 bits fraccionarios. Para adicionar el sesgo a la suma de los productos se requiere entonces hacer coincidir la posición del punto binario en ambos términos.
+
+Una vez se ha redondeado el resultado se aplica la función de activación de la capa oculta, denominada unidad lineal rectificada (ReLU). Con esta función los valores negativos se hacen cero y los positivos se conservan dentro del intervalo de representación. Las diez salidas obtenidas se multiplican por los pesos de la neurona de salida. En esta última se utiliza una función lineal y el dato se adecúa al intervalo de salida del circuito.
+
+Para determinar la latencia, es decir, el tiempo que transcurre entre la aceptación de una muestra y la actualización de la salida, se toma como origen el flanco en el cual el [controlador](rtl/ANNController.v) recibe la solicitud `StartANN` mientras se encuentra disponible, condición indicada por `ANNReady`.
 
 | Flancos desde la aceptación | Módulos | Operación |
 |---|---|---|
@@ -37,7 +45,7 @@ Durante estos diez ciclos el controlador ignora las solicitudes adicionales. La 
 
 ## Comprobación de la descripción
 
-Para verificar el cálculo se aprovecha que la diferencia entre ReLU(x) y ReLU(−x) es igual a x. El [generador de coeficientes](sim/demo.py) utiliza dos neuronas por cada entrada y asigna pesos conocidos. Esto permite calcular la salida esperada mediante una expresión afín independiente del árbol de sumadores implementado en Verilog.
+Para verificar el cálculo se aprovecha que la diferencia entre ReLU(x) y ReLU(−x) es igual a x. El [generador de coeficientes](sim/demo.py) utiliza dos neuronas por cada entrada y asigna pesos conocidos. Por ejemplo, si el valor aplicado a la pareja es −3, la primera neurona entrega cero y la segunda entrega 3. Al restar las dos salidas se recupera el valor −3. Con esta relación se calcula la salida esperada mediante una expresión afín independiente del árbol de sumadores implementado en Verilog.
 
 Con Python 3, Make e Icarus Verilog instalados, se debe ejecutar `make test` desde la raíz. El [banco de pruebas](sim/ANNController_TB.sv) aplica inicialmente los cuatro casos de la tabla en el orden indicado. Si se cambia la secuencia, también cambian los valores almacenados en la capa de entrada.
 
