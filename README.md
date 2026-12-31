@@ -1,12 +1,8 @@
-# Descripción modular de una red neuronal artificial en Verilog
+# Arquitectura modular de una red neuronal artificial en Verilog
 
-Al medir periódicamente una variable y comparar su valor con el que se desea obtener, es posible que en dos instantes diferentes se presente el mismo error. Por ejemplo, para una referencia de 100 y una medida de 95 se obtiene un error de cinco unidades. Si la medida anterior fue de 90, la variable se está aproximando a la referencia. Si fue de 98, se está alejando de ella. Por esta razón, al determinar la acción que se va a realizar sobre el sistema puede ser de interés conservar, además del error actual, información de los instantes anteriores.
+ANN Modular es una arquitectura de red neuronal artificial descrita en Verilog que permite estudiar la implementación de las neuronas en punto fijo y el procesamiento en paralelo de sus entradas. La red implementada tiene cinco entradas, una capa oculta de diez neuronas con función de activación ReLU y una neurona de salida con función lineal.
 
-Una forma de relacionar estos datos para obtener un valor de salida consiste en utilizar una **red neuronal artificial** (ANN, por sus siglas en inglés). La red está conformada por unidades de cálculo denominadas neuronas. En cada neurona se multiplica el valor de cada entrada por un coeficiente, denominado peso, se suman los productos y se adiciona un término independiente o sesgo. Al resultado de esta operación se le aplica una función de activación que determina la salida de la neurona.
-
-Cuando varias neuronas reciben los mismos datos se pueden utilizar pesos diferentes en cada una de ellas. Sus salidas constituyen entonces un nuevo conjunto de datos que puede utilizar otra neurona para realizar el cálculo siguiente. De esta manera se organiza la red en capas.
-
-Para estudiar la implementación de estas operaciones en un dispositivo de lógica programable (FPGA) se describió en Verilog una red de cinco entradas, diez neuronas en la capa intermedia u oculta y una neurona de salida. En la figura se muestra cómo se distribuyen las operaciones desde que se acepta una muestra hasta que se actualiza la salida de la red.
+La descripción se organizó de manera que se pueda estudiar por separado el funcionamiento de una neurona, la conexión de varias neuronas para conformar una capa y la secuencia de operaciones que se requiere para obtener una salida de la red. En la figura se indica en qué parte del recorrido se realizan simultáneamente las multiplicaciones y en cuáles se almacenan los resultados parciales.
 
 ```mermaid
 flowchart LR
@@ -18,21 +14,25 @@ flowchart LR
     R --> D["DataOut"]
 ```
 
-## Conformación de los datos de entrada
+## Datos de entrada
 
-En el ejemplo inicial se utilizaron dos medidas consecutivas para establecer si la variable se aproximaba a la referencia. En la [capa de entrada](rtl/ANNInputLayer.v) se calcula el error restando la medida de la referencia y se conservan, además del valor actual, los dos errores anteriores. Las dos entradas restantes corresponden a los últimos valores de la señal de realimentación.
+Para esta implementación se seleccionaron cinco datos que se utilizan en aplicaciones de control digital. Los tres primeros corresponden al error actual y a los errores de los dos instantes de muestreo anteriores. Los dos restantes corresponden a los últimos valores de la señal de realimentación.
 
-Al iniciar un cálculo, el valor presente en `DutyFeedback` corresponde a la acción que ya se aplicó al sistema. El registro que conservaba este valor antes de la captura contiene entonces la acción aplicada en el periodo anterior. La actualización se realiza únicamente al aceptar una nueva muestra, de modo que los ciclos empleados en calcular la salida no desplazan nuevamente el historial.
+En la [capa de entrada](rtl/ANNInputLayer.v) se obtiene el error restando la medida de la referencia. Si la referencia se mantiene en 100 y el valor medido es 95, el error es de cinco unidades. Con una medida anterior de 90, el error se ha reducido de diez a cinco. Si la medida anterior era de 98, el error ha aumentado de dos a cinco. Al conservar las muestras anteriores se pueden distinguir estas dos condiciones aunque el error actual sea el mismo.
 
-## Operación de las neuronas
+Al aceptar una muestra, `DutyFeedback` contiene el valor de la acción que ya se aplicó al sistema. El dato que se había conservado en el registro corresponde a la acción anterior. El historial se actualiza una sola vez por muestra, independientemente de la cantidad de ciclos que se utilicen en el cálculo.
 
-Como cada neurona de la [capa oculta](rtl/ANNHiddenLayer.v) recibe cinco datos, para las diez neuronas se requieren cincuenta multiplicaciones. Los productos son independientes y se pueden calcular simultáneamente. Para efectuar las sumas, en cambio, se debe disponer de los resultados de las multiplicaciones. Por esta razón se almacenan los resultados parciales en registros y se distribuye el cálculo en varios ciclos de reloj.
+## Implementación de las neuronas
 
-Los datos se representan en punto fijo con 18 bits con signo, de los cuales 12 corresponden a la parte fraccionaria. Al multiplicar dos datos se obtienen 24 bits fraccionarios. Para adicionar el sesgo a la suma de los productos se requiere entonces hacer coincidir la posición del punto binario en ambos términos.
+Cada neurona de la [capa oculta](rtl/ANNHiddenLayer.v) multiplica las cinco entradas por sus respectivos pesos, suma los productos y adiciona el sesgo. Al distribuir las mismas entradas entre las diez neuronas se dispone de los datos necesarios para calcular los cincuenta productos en paralelo. En cada neurona se suman por parejas los cinco productos y el sesgo, de manera que en la primera etapa de suma se obtienen tres resultados parciales.
 
-Una vez se ha redondeado el resultado se aplica la función de activación de la capa oculta, denominada unidad lineal rectificada (ReLU). Con esta función los valores negativos se hacen cero y los positivos se conservan dentro del intervalo de representación. Las diez salidas obtenidas se multiplican por los pesos de la neurona de salida. En esta última se utiliza una función lineal y el dato se adecúa al intervalo de salida del circuito.
+Los datos se representan con 18 bits con signo, de los cuales 12 corresponden a la parte fraccionaria. Como el producto conserva 24 bits fraccionarios, el sesgo se desplaza doce posiciones a la izquierda antes de efectuar la suma. Al finalizar se redondea el resultado y se aplica la función de activación ReLU, que asigna cero a los valores negativos.
 
-Para determinar la latencia, es decir, el tiempo que transcurre entre la aceptación de una muestra y la actualización de la salida, se toma como origen el flanco en el cual el [controlador](rtl/ANNController.v) recibe la solicitud `StartANN` mientras se encuentra disponible, condición indicada por `ANNReady`.
+Las diez salidas de la capa oculta se utilizan como entradas de la neurona de salida. En esta última se calculan diez productos y se reduce el número de sumas pendientes en cada etapa hasta obtener un solo resultado.
+
+## Secuencia de cálculo
+
+El [controlador](rtl/ANNController.v) inicia una operación en el flanco de reloj en el cual coinciden la solicitud `StartANN` y la indicación de disponibilidad `ANNReady`. Tomando este flanco como origen, la distribución de las operaciones es la siguiente.
 
 | Flancos desde la aceptación | Módulos | Operación |
 |---|---|---|
@@ -41,13 +41,13 @@ Para determinar la latencia, es decir, el tiempo que transcurre entre la aceptac
 | 5 a 9 | [Capa de salida](rtl/ANNOutputLayer.v) y [neurona lineal](rtl/ANNOutputNeuronLinear.v) | Reduce los diez productos en un árbol de sumas y cuantiza. |
 | 10 | [Controlador](rtl/ANNController.v) | Actualiza la salida y vuelve al estado disponible. |
 
-Durante estos diez ciclos el controlador ignora las solicitudes adicionales. La siguiente muestra puede aceptarse en el flanco 11. Esta diferencia entre latencia e intervalo de aceptación es importante cuando se desea determinar la frecuencia a la cual se puede actualizar la salida.
+La salida se actualiza diez ciclos después de la captura. Durante este intervalo se ignoran las solicitudes adicionales. La siguiente muestra puede aceptarse en el flanco 11. Esta distinción permite determinar tanto la latencia de la red como el intervalo mínimo entre dos muestras consecutivas.
 
-## Comprobación de la descripción
+## Verificación de la arquitectura
 
-Para verificar el cálculo se aprovecha que la diferencia entre ReLU(x) y ReLU(−x) es igual a x. El [generador de coeficientes](sim/demo.py) utiliza dos neuronas por cada entrada y asigna pesos conocidos. Por ejemplo, si el valor aplicado a la pareja es −3, la primera neurona entrega cero y la segunda entrega 3. Al restar las dos salidas se recupera el valor −3. Con esta relación se calcula la salida esperada mediante una expresión afín independiente del árbol de sumadores implementado en Verilog.
+Para comprobar los resultados se utiliza una propiedad de la función de activación. La diferencia entre `ReLU(x)` y `ReLU(−x)` es igual a `x`. El [generador de coeficientes](sim/demo.py) asigna dos neuronas a cada entrada, lo cual permite calcular el resultado esperado mediante una expresión afín independiente del circuito de sumadores.
 
-Con Python 3, Make e Icarus Verilog instalados, se debe ejecutar `make test` desde la raíz. El [banco de pruebas](sim/ANNController_TB.sv) aplica inicialmente los cuatro casos de la tabla en el orden indicado. Si se cambia la secuencia, también cambian los valores almacenados en la capa de entrada.
+Desde la raíz del repositorio se ejecuta `make test` con Python 3, Make e Icarus Verilog instalados. El [banco de pruebas](sim/ANNController_TB.sv) aplica inicialmente los cuatro casos de la tabla. El orden es importante debido a que parte de los datos utilizados en cada cálculo provienen de las muestras anteriores.
 
 | Referencia | Muestra | Realimentación | Salida esperada en secuencia |
 |---:|---:|---:|---:|
@@ -56,8 +56,8 @@ Con Python 3, Make e Icarus Verilog instalados, se debe ejecutar `make test` des
 | 0 | 1023 | 0 | 0 |
 | 512 | 512 | 312 | 593 |
 
-La simulación comprende 260 transacciones, incluyendo las condiciones de saturación y el reinicio durante una operación. El resultado esperado es `PASS ANN 260 cases | 10 cycles | reset and busy`. Con `make demo` se generan únicamente las memorias y los vectores de prueba en `build/demo/`.
+Se comprueban 260 transacciones, incluyendo la saturación de la salida y el reinicio durante una operación. El mensaje de comprobación es `PASS ANN 260 cases | 10 cycles | reset and busy`. Con `make demo` se generan únicamente las memorias y los vectores de prueba en `build/demo/`.
 
-Los coeficientes de este ejemplo se utilizan exclusivamente para comprobar la arquitectura de inferencia en simulación. El ejemplo no debe conectarse a una etapa de potencia.
+Los coeficientes del ejemplo se utilizan exclusivamente para comprobar la arquitectura de inferencia en simulación. El ejemplo no debe conectarse a una etapa de potencia.
 
 Diseño y desarrollo de Rosnnel Moncada. La [licencia de estudio individual](LICENSE) permite estudiar y modificar el material en privado. La docencia institucional que requiera autorización se ofrece mediante licencia de pago. El uso comercial se acuerda por separado.
